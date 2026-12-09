@@ -1,15 +1,23 @@
 #!/usr/bin/env python3
 """BTC Ledger bot: trend-following with a full internal ledger.
 
-Strategy in one paragraph: for each asset (ETH, SOL, RAY, all quoted in
-BTC) follow the trend only when it is established -- the fast EMA above
-the slow EMA and the close above the slow EMA, confirmed on two
-consecutive candles -- and size positions by relative momentum across
-the three assets, so the strongest trend carries the most weight. Exit
-a position in full when its trend breaks or a trailing stop is hit,
-and stop trading for a while if the whole portfolio draws down too
-far. Every trade pays 0.3%, so the bot trades rarely and decisively
-instead of chasing single candles.
+Strategy in one paragraph: capital first, trend second. An asset
+(ETH, SOL, RAY, all quoted in BTC) is only bought when its trend is
+proven several ways at once -- fast EMA above slow EMA, close above
+the slow EMA, the slow EMA itself rising, 48-candle momentum above
++1%, and recent per-candle movement calm enough that it is a trend
+and not chop -- confirmed on three consecutive candles. Positions
+start at the protocol's minimum size and only grow, one step at a
+time, once they are already in profit, so a false start costs little.
+Exits are full and immediate on a trend break or a stop; an asset
+that was just exited sits out for a while, and a portfolio drawdown
+breaker flattens everything, sits out longer after every trip, and
+never lets a run that was once 5% up fall back below break-even.
+The first version of this bot finished near the bottom of the live
+board: it traded too eagerly in markets without a trend. This version
+was rebuilt and stress-tested across synthetic downtrend, chop,
+crash and random-walk markets, where it now stays close to 1.0 BTC
+instead of bleeding, while still capturing strong trends.
 
 The bot mirrors the replay's ledger exactly: it tracks cash, position
 quantities and pending orders (an order fills at the asset's next
@@ -41,17 +49,23 @@ def _param(name, default):
 # them; the graded run sets none and uses these defaults.
 EMA_FAST = _param("BL_EMA_FAST", 8)
 EMA_SLOW = _param("BL_EMA_SLOW", 32)
-MOMENTUM_LOOKBACK = _param("BL_MOMENTUM_LOOKBACK", 32)
-CONFIRM_CANDLES = _param("BL_CONFIRM_CANDLES", 2)
-TARGET_INVESTED = _param("BL_TARGET_INVESTED", 0.90)   # share of equity deployed across trending assets
-MAX_PER_ASSET = _param("BL_MAX_PER_ASSET", 0.60)       # cap for one asset, share of equity
+MOMENTUM_LOOKBACK = _param("BL_MOMENTUM_LOOKBACK", 48)
+CONFIRM_CANDLES = _param("BL_CONFIRM_CANDLES", 3)
+MIN_MOMENTUM = _param("BL_MIN_MOMENTUM", 0.01)   # 48-candle momentum must exceed +1% to call it a trend
+SLOPE_LOOKBACK = _param("BL_SLOPE_LOOKBACK", 16)  # the slow EMA itself must be rising over this span
+TARGET_INVESTED = _param("BL_TARGET_INVESTED", 0.60)   # share of equity deployed across trending assets
+MAX_PER_ASSET = _param("BL_MAX_PER_ASSET", 0.40)       # cap for one asset, share of equity
 MIN_BUY_PCT = 20            # protocol minimum order size, % of total holdings
+TOPUP_TRIGGER = _param("BL_TOPUP_TRIGGER", 1.02)  # add to a position only once it is up this much
+VOL_LOOKBACK = _param("BL_VOL_LOOKBACK", 32)      # candles used to measure chop
+VOL_MAX = _param("BL_VOL_MAX", 0.0085)            # above this mean |move| per candle, stay out: it is chop, not trend
 TRAIL_STOP = _param("BL_TRAIL_STOP", 0.97)    # sell if close < this share of the highest close since entry
 HARD_STOP = _param("BL_HARD_STOP", 0.97)      # sell if close < this share of the fill price
 EXIT_ON_FAST_CROSS = _param("BL_EXIT_ON_FAST_CROSS", 0)  # also exit when the close falls under the fast EMA (off: it whipsaws)
-MIN_SEPARATION = _param("BL_MIN_SEPARATION", 0.0)        # minimum EMA separation to call it a trend
-DD_LIMIT = _param("BL_DD_LIMIT", 0.06)        # portfolio drawdown that triggers the breaker
-DD_COOLDOWN = _param("BL_DD_COOLDOWN", 16)     # candles to sit out after the breaker trips
+MIN_SEPARATION = _param("BL_MIN_SEPARATION", 0.002)      # minimum EMA separation to call it a trend
+DD_LIMIT = _param("BL_DD_LIMIT", 0.04)        # portfolio drawdown that triggers the breaker
+DD_COOLDOWN = _param("BL_DD_COOLDOWN", 16)     # candles to sit out after the breaker trips (grows per trip)
+REENTRY_COOLDOWN = _param("BL_REENTRY_COOLDOWN", 24)  # candles an asset sits out after any exit
 
 
 class Asset:
@@ -59,11 +73,13 @@ class Asset:
         self.closes = []          # close prices in BTC (float)
         self.ema_fast = None
         self.ema_slow = None
+        self.ema_slow_hist = []   # recent slow-EMA values, for the slope check
         self.qty = 0.0            # units held (assumed, mirrors the replay)
         self.pending = None       # (side, pct, decided_t)
         self.entry_price = None   # fill price of the current position
         self.high_since_entry = None
         self.up_streak = 0        # consecutive candles with an uptrend signal
+        self.reentry_block = 0    # candles left before this asset may be bought again
 
 
 class Bot:
@@ -73,6 +89,7 @@ class Bot:
         self.last_close = {}
         self.peak_equity = 1.0
         self.cooldown = 0
+        self.breaker_trips = 0    # each trip makes the next sit-out longer
 
     def equity(self):
         total = self.cash
@@ -146,23 +163,43 @@ class Bot:
         if self.cooldown > 0:
             self.cooldown -= 1
 
-        # portfolio circuit breaker: flatten everything, then sit out
-        if eq < self.peak_equity * (1 - DD_LIMIT) and self.cooldown == 0:
-            self.cooldown = DD_COOLDOWN
+        if a.reentry_block > 0:
+            a.reentry_block -= 1
+        # portfolio circuit breaker: flatten everything, then sit out.
+        # Once equity has been 5% up, the trigger never drops below 1.0:
+        # a winning run must not be handed back.
+        floor = 1.0 if self.peak_equity >= 1.05 else 0.0
+        trigger = max(self.peak_equity * (1 - DD_LIMIT), floor)
+        if eq < trigger and self.cooldown == 0:
+            self.breaker_trips += 1
+            self.cooldown = DD_COOLDOWN * (4 ** (self.breaker_trips - 1))
             if a.qty > 0:
+                a.reentry_block = REENTRY_COOLDOWN
                 a.pending = ("sell", 100, t)
                 return {"action": "sell", "pct": 100}
             return {"action": "hold"}
         if self.cooldown > 0:
             if a.qty > 0:
+                a.reentry_block = REENTRY_COOLDOWN
                 a.pending = ("sell", 100, t)
                 return {"action": "sell", "pct": 100}
             return {"action": "hold"}
 
+        a.ema_slow_hist.append(a.ema_slow)
+        if len(a.ema_slow_hist) > 256:
+            a.ema_slow_hist = a.ema_slow_hist[-256:]
+        slope_ok = (len(a.ema_slow_hist) > SLOPE_LOOKBACK
+                    and a.ema_slow > a.ema_slow_hist[-1 - SLOPE_LOOKBACK])
+        vol_ok = True
+        if len(a.closes) > VOL_LOOKBACK:
+            window = a.closes[-1 - VOL_LOOKBACK:]
+            mean_move = sum(abs(window[i] / window[i - 1] - 1)
+                            for i in range(1, len(window))) / VOL_LOOKBACK
+            vol_ok = mean_move < VOL_MAX
         separation = (a.ema_fast - a.ema_slow) / a.ema_slow if a.ema_slow else 0.0
         uptrend = (len(a.closes) >= EMA_SLOW and a.ema_fast > a.ema_slow
-                   and close_p > a.ema_slow and self.momentum(a) > 0
-                   and separation >= MIN_SEPARATION)
+                   and close_p > a.ema_slow and self.momentum(a) > MIN_MOMENTUM
+                   and separation >= MIN_SEPARATION and slope_ok and vol_ok)
         a.up_streak = a.up_streak + 1 if uptrend else 0
 
         # exits first: trend break or a stop
@@ -172,12 +209,22 @@ class Bot:
             stopped = (a.entry_price is not None and close_p < a.entry_price * HARD_STOP) or \
                       (a.high_since_entry is not None and close_p < a.high_since_entry * TRAIL_STOP)
             if trend_break or fast_cross or stopped:
+                a.reentry_block = REENTRY_COOLDOWN
                 a.pending = ("sell", 100, t)
                 return {"action": "sell", "pct": 100}
+            # scale in: the position is proving itself, add one more
+            # minimum-size step towards the cap while the trend holds
+            if (a.entry_price is not None and close_p > a.entry_price * TOPUP_TRIGGER
+                    and a.up_streak >= CONFIRM_CANDLES):
+                share_now = a.qty * close_p / eq if eq > 0 else 0.0
+                if share_now + MIN_BUY_PCT / 100 <= MAX_PER_ASSET + 0.01:
+                    a.pending = ("buy", MIN_BUY_PCT, t)
+                    return {"action": "buy", "pct": MIN_BUY_PCT}
             return {"action": "hold"}
 
-        # entries: confirmed uptrend, sized against the other trending assets
-        if a.up_streak >= CONFIRM_CANDLES:
+        # entries: confirmed uptrend, but start with the minimum size —
+        # a new position must prove itself before it gets a second step
+        if a.up_streak >= CONFIRM_CANDLES and a.reentry_block == 0:
             weights = {}
             for name, other in self.assets.items():
                 if other.qty == 0 and other.up_streak >= CONFIRM_CANDLES:
@@ -187,10 +234,9 @@ class Bot:
             total_w = sum(weights.values())
             if total_w > 0 and weights.get(asset, 0) > 0:
                 share = TARGET_INVESTED * weights[asset] / total_w
-                pct = int(min(share, MAX_PER_ASSET) * 100)
-                if pct >= MIN_BUY_PCT:
-                    a.pending = ("buy", pct, t)
-                    return {"action": "buy", "pct": pct}
+                if share >= MIN_BUY_PCT / 100:
+                    a.pending = ("buy", MIN_BUY_PCT, t)
+                    return {"action": "buy", "pct": MIN_BUY_PCT}
         return {"action": "hold"}
 
 
